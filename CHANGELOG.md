@@ -4,6 +4,15 @@ All notable changes to `webrek/laravel-mongo-permission` are documented
 here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `Role::syncAccess()` validates a complete permission/parent selection and saves it with optional name changes in one document write, using the same graph lock as `inheritsFrom()` and compare-and-swap against concurrent grant changes. This API is intended for the coordinated 2.1 release and the next Filament bridge.
+
+### Fixed
+- Isolate principal and catalog caches by model, resolved storage and optional trusted tenant scope; retire previous cache entries using format 3.
+- Preserve the legacy invalidation API across every principal scope sharing an identifier. See [cache identity upgrade notes](docs/upgrading-cache-identity.md).
+
 ## [2.0.0] - 2026-09-19
 
 ### Validation

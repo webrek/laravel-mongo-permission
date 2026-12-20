@@ -34,5 +34,9 @@ return [
         'expiration_time' => 86400,
         'key' => 'mongo-permission',
         'store' => 'default',
+        // Optional callable (object $model): string|int|null. Resolve an opaque
+        // tenant identifier from trusted application context when storage/team
+        // identity alone does not describe the tenant. Evaluated on each lookup.
+        'scope_resolver' => null,
     ],
 ];

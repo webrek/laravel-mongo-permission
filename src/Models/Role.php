@@ -18,6 +18,7 @@ use Webrek\MongoPermission\Exceptions\RoleHierarchyTooDeep;
 use Webrek\MongoPermission\PermissionRegistrar;
 use Webrek\MongoPermission\Support\AtomicArray;
 use Webrek\MongoPermission\Support\Entry;
+use Webrek\MongoPermission\Support\RoleGraph;
 use Webrek\MongoPermission\Support\TeamScope;
 
 class Role extends Model implements RoleContract
@@ -158,6 +159,111 @@ class Role extends Model implements RoleContract
     public function syncPermissions(...$permissions): self
     {
         return $this->changePermissions($permissions, 'sync');
+    }
+
+    /**
+     * Atomically replace both access arrays and optional display attributes.
+     * The full proposed hierarchy is validated before the document is written.
+     *
+     * @param array<PermissionContract> $permissions
+     * @param array<RoleContract> $parents
+     * @param array{name?: string} $attributes
+     */
+    public function syncAccess(array $permissions, array $parents, array $attributes = []): self
+    {
+        if (array_diff(array_keys($attributes), ['name'])) {
+            throw new \InvalidArgumentException('syncAccess only accepts the name display attribute; guard and team are immutable.');
+        }
+        if (! $this->exists) {
+            $this->guard_name ??= config('permission.default_guard', 'web');
+            $this->team_id ??= TeamScope::active();
+        }
+
+        return app(PermissionRegistrar::class)->withLock('hierarchy:'.static::class.':'.$this->guard_name, function () use ($permissions, $parents, $attributes): self {
+            $permissionIds = $this->resolvePermissionIds($permissions);
+            $parentIds = [];
+            $parentName = (string) $this->name;
+            foreach ($parents as $parent) {
+                TeamScope::validate($parent, $this->guard_name, $this->team_id);
+                $parentIds[] = (string) $parent->getKey();
+                $parentName = $parent->getName();
+            }
+            $parentIds = array_values(array_unique($parentIds));
+            if ($this->getKey() === null) {
+                $this->setAttribute($this->getKeyName(), new \MongoDB\BSON\ObjectId);
+            }
+            $this->validateParentIds($parentIds, $parentName);
+            $updates = array_merge($attributes, ['permission_ids' => $permissionIds, 'parent_role_ids' => $parentIds]);
+            $beforePermissions = [];
+            $beforeParents = [];
+
+            if (! $this->exists) {
+                $this->fill($updates);
+                if (! $this->save()) {
+                    throw new \RuntimeException('The role could not be created.');
+                }
+            } else {
+                $written = false;
+                for ($attempt = 0; $attempt < 20; $attempt++) {
+                    $fresh = $this->newQuery()->findOrFail($this->getKey());
+                    if ($fresh->guard_name !== $this->guard_name || $fresh->team_id !== $this->team_id) {
+                        throw new \RuntimeException('The role scope changed while it was being edited.');
+                    }
+                    $beforePermissions = array_map('strval', $fresh->permission_ids ?? []);
+                    $beforeParents = array_map('strval', $fresh->parent_role_ids ?? []);
+                    $query = $this->newQuery()->whereKey($this->getKey())
+                        ->where('guard_name', $fresh->guard_name)->where('team_id', $fresh->team_id);
+                    foreach (['permission_ids', 'parent_role_ids'] as $field) {
+                        if (array_key_exists($field, $fresh->getAttributes())) {
+                            $query->where($field, '=', $fresh->getAttribute($field));
+                        } else {
+                            $query->where($field, 'exists', false);
+                        }
+                    }
+                    $unchanged = $beforePermissions === $permissionIds && $beforeParents === $parentIds
+                        && (! array_key_exists('name', $attributes) || $fresh->name === $attributes['name']);
+                    if ($unchanged || $query->update($updates) === 1) {
+                        $written = true;
+                        foreach ($updates as $field => $value) {
+                            $this->setAttribute($field, $value);
+                            $this->syncOriginalAttribute($field);
+                        }
+                        break;
+                    }
+                }
+                if (! $written) {
+                    throw new \RuntimeException('Concurrent role updates exceeded the retry limit. Retry the operation.');
+                }
+            }
+
+            app(PermissionRegistrar::class)->bumpCacheVersion();
+            $permissionClass = config('permission.models.permission');
+            $changed = array_merge(array_diff($beforePermissions, $permissionIds), array_diff($permissionIds, $beforePermissions));
+            foreach ($permissionClass::query()->whereIn('_id', $changed)->get() as $permission) {
+                $event = in_array((string) $permission->getKey(), $permissionIds, true) ? PermissionAttached::class : PermissionDetached::class;
+                event(new $event($this, $permission, $this->team_id, $this->guard_name));
+            }
+            $changedParents = array_merge(array_diff($beforeParents, $parentIds), array_diff($parentIds, $beforeParents));
+            foreach ($this->newQuery()->whereIn('_id', $changedParents)->getModels() as $parent) {
+                if (! $parent instanceof RoleContract) {
+                    throw new \LogicException('Role models must implement the role contract.');
+                }
+                event(new RoleParentChanged($this, $parent, in_array((string) $parent->getKey(), $parentIds, true) ? 'attached' : 'detached'));
+            }
+
+            return $this;
+        });
+    }
+
+    /** @param array<string> $parentIds */
+    protected function validateParentIds(array $parentIds, string $parentName): void
+    {
+        $edges = [];
+        foreach ($this->newQuery()->where('guard_name', $this->guard_name)->get() as $role) {
+            $edges[(string) $role->getKey()] = array_map('strval', $role->parent_role_ids ?? []);
+        }
+        $edges[(string) $this->getKey()] = $parentIds;
+        RoleGraph::validate($edges, (string) $this->getKey(), (int) config('permission.role_hierarchy_max_depth', 5), $this->name, $parentName);
     }
 
     protected function changePermissions(array $permissions, string $operation): self
