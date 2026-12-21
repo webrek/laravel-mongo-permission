@@ -187,7 +187,9 @@ class PermissionRegistrar
     public function catalog(string $class, string $guard): Collection
     {
         $team = TeamScope::active();
-        $key = $this->versionKey().'.'.$this->cacheVersion().'.catalog.'.hash('sha256', serialize([$class, $guard, $team, config('permission.teams')]));
+        $key = $this->versionKey().'.'.$this->cacheVersion().'.format3.catalog.'.hash('sha256', serialize([
+            $this->modelCacheScope(new $class), $guard, $team, config('permission.teams'),
+        ]));
 
         return $this->remember($key, function () use ($class, $guard, $team) {
             $query = $class::query()->where('guard_name', $guard);
@@ -204,7 +206,7 @@ class PermissionRegistrar
     protected function entriesFor(object $user, string $kind, ?string $guard = null): array
     {
         $guard ??= Guard::resolveForModel($user);
-        $key = $this->cacheKey((string) $user->getKey(), $this->getTeamId(), $kind, $guard);
+        $key = $this->cacheKeyForUser($user, $this->getTeamId(), $kind, $guard);
 
         return $this->remember($key, function () use ($user, $kind, $guard) {
             $fresh = $user->fresh() ?? $user;
@@ -399,12 +401,70 @@ class PermissionRegistrar
 
     public function cacheKey(string $userId, ?string $teamId, string $kind, ?string $guard = null): string
     {
-        $ns = config('permission.cache.key', 'mongo-permission');
         $guard ??= config('auth.defaults.guard', config('permission.default_guard'));
-        $scope = hash('sha256', serialize([$teamId, $guard, (bool) config('permission.teams'), (bool) config('permission.strict_team_isolation')]));
+        $provider = config('auth.guards.'.$guard.'.provider', 'users');
+        $class = config('auth.providers.'.$provider.'.model');
+        $model = is_string($class) && class_exists($class) ? new $class : null;
+
+        return $this->scopedCacheKey($userId, $teamId, $kind, $guard, $model === null ? [] : $this->modelCacheScope($model));
+    }
+
+    /** Use this form when more than one principal model uses the same guard. */
+    public function cacheKeyForUser(object $user, ?string $teamId, string $kind, ?string $guard = null): string
+    {
+        return $this->scopedCacheKey(
+            (string) $user->getKey(), $teamId, $kind,
+            $guard ?? Guard::resolveForModel($user), $this->modelCacheScope($user),
+        );
+    }
+
+    /**
+     * Resolve storage identity on every lookup: workers can switch tenant databases.
+     * The optional resolver must use trusted, server-side tenant context.
+     *
+     * @return array<mixed>
+     */
+    protected function modelCacheScope(object $model): array
+    {
+        $connection = method_exists($model, 'getConnection') ? $model->getConnection() : null;
+        $storage = $connection === null ? null : [
+            method_exists($connection, 'getName') ? $connection->getName() : null,
+            method_exists($connection, 'getDatabaseName') ? $connection->getDatabaseName() : null,
+            method_exists($connection, 'getConfig') ? [
+                $connection->getConfig('driver'), $connection->getConfig('host'),
+                $connection->getConfig('port'), $connection->getConfig('dsn'),
+                $connection->getConfig('url'),
+            ] : null,
+        ];
+        $resolver = config('permission.cache.scope_resolver');
+        if ($resolver !== null && ! is_callable($resolver)) {
+            throw new \InvalidArgumentException('permission.cache.scope_resolver must be callable or null.');
+        }
+        $tenant = $resolver === null ? null : $resolver($model);
+        if ($tenant !== null && ! is_string($tenant) && ! is_int($tenant)) {
+            throw new \InvalidArgumentException('The permission cache scope resolver must return a string, integer or null.');
+        }
+
+        return [
+            $model::class, $storage,
+            method_exists($model, 'getTable') ? $model->getTable() : null,
+            $tenant,
+        ];
+    }
+
+    /** @param array<mixed> $principalScope */
+    protected function scopedCacheKey(string $userId, ?string $teamId, string $kind, string $guard, array $principalScope): string
+    {
+        $ns = config('permission.cache.key', 'mongo-permission');
+        $scope = hash('sha256', serialize([
+            $principalScope, $teamId, $guard,
+            (bool) config('permission.teams'), (bool) config('permission.strict_team_isolation'),
+        ]));
+        // Keep the existing broad revision: the legacy invalidation API must
+        // invalidate every model/storage scope carrying this identifier.
         $revision = $this->generation($this->versionKey().'.user.'.$userId);
 
-        // Format 2 includes permission identity; do not reuse older name-only entries.
-        return "{$ns}.format2.v{$this->cacheVersion()}.user.{$userId}.r{$revision}.scope.{$scope}.{$kind}";
+        // Do not reuse entries written before principal/storage isolation.
+        return "{$ns}.format3.v{$this->cacheVersion()}.user.{$userId}.r{$revision}.scope.{$scope}.{$kind}";
     }
 }
